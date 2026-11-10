@@ -1,33 +1,38 @@
-use std::{sync::Arc, time::Duration};
-
-use opencode_rs::{
-    Client,
-    server::{ManagedServer, ServerOptions},
-    types::{
-        message::{Message, Part, PromptPart, PromptRequest},
-        project::ModelRef,
-        session::CreateSessionRequest,
-    },
+use std::{
+    process::Stdio,
+    time::{Duration, Instant},
 };
-use serde_json::Value;
-use tokio::{sync::Mutex, time::timeout};
+
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::{
+    process::Command,
+    time::{sleep, timeout},
+};
+use url::{Host, Url};
 
 use crate::{
-    error::{AppError, Result},
+    error::{AppError, Result, body_excerpt},
     model::{ScoredCandidate, YoutubeTrack},
 };
 
-const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";
 const TIMEOUT: Duration = Duration::from_secs(180);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct OpencodeResolver {
-    client: Client,
-    config: OpencodeConfig,
-    _server: Option<Arc<Mutex<ManagedServer>>>,
+    client: OpencodeClient,
+    model: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
+struct OpencodeClient {
+    http: Client,
+    base_url: String,
+    password: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct OpencodeConfig {
     base_url: Option<String>,
     model: Option<String>,
@@ -52,35 +57,33 @@ impl OpencodeResolution {
 
 impl OpencodeResolver {
     pub async fn connect(config: OpencodeConfig) -> Result<Self> {
-        let base_url = config.base_url.as_deref().unwrap_or(DEFAULT_SERVER);
+        let model = config.model_ref()?;
+        let explicit = config.base_url.is_some();
+        let base_url = match config.base_url.as_deref() {
+            Some(base_url) => base_url.to_string(),
+            None => ensure_service().await?,
+        };
 
-        if let Ok(client) = healthy_client(base_url).await {
-            return Ok(Self {
-                client,
-                config,
-                _server: None,
-            });
-        }
-        if config.base_url.is_some() {
-            return Err(AppError::InvalidInput(format!(
-                "no healthy opencode server at {base_url}"
-            )));
-        }
+        // The environment can belong to a different opencode instance than the
+        // local service, so an explicitly configured server prefers it while
+        // the discovered service asks opencode for its own credentials. Never
+        // send the local service password to a non-loopback server.
+        let password = if explicit {
+            match env_password() {
+                Some(password) => Some(password),
+                None if is_loopback(&base_url) => service_password().await,
+                None => None,
+            }
+        } else {
+            service_password().await
+        };
 
-        let server = ManagedServer::start(
-            ServerOptions::new()
-                .hostname("127.0.0.1")
-                .startup_timeout_ms(10_000),
-        )
-        .await
-        .map_err(|err| AppError::InvalidInput(format!("failed to start opencode serve: {err}")))?;
-        let client = client(server.url().as_str())?;
+        let client = OpencodeClient::new(&base_url, password)?;
+        client.check().await.map_err(|err| {
+            AppError::Opencode(format!("no usable opencode v2 server at {base_url}: {err}"))
+        })?;
 
-        Ok(Self {
-            client,
-            config,
-            _server: Some(Arc::new(Mutex::new(server))),
-        })
+        Ok(Self { client, model })
     }
 
     pub async fn resolve(
@@ -92,23 +95,39 @@ impl OpencodeResolver {
             return Ok(no_choice("no Spotify candidates were available"));
         }
 
-        let session = self
-            .client
-            .sessions()
-            .create(&CreateSessionRequest {
-                title: Some(format!("[y2s] ambiguous match #{}", youtube.index + 1)),
-                ..Default::default()
-            })
-            .await
-            .map_err(|err| {
-                AppError::InvalidInput(format!("opencode session create failed: {err}"))
-            })?;
-
+        let session_id = self.create_session(youtube).await?;
         let result = self
-            .resolve_in_session(&session.id, youtube, candidates)
+            .resolve_in_session(&session_id, youtube, candidates)
             .await;
-        let _ = self.client.sessions().delete(&session.id).await;
+        let _ = self
+            .client
+            .delete(&format!("/api/session/{session_id}"))
+            .await;
         result
+    }
+
+    async fn create_session(&self, youtube: &YoutubeTrack) -> Result<String> {
+        let directory = std::env::current_dir()?.to_string_lossy().to_string();
+        let mut body = json!({
+            "title": format!("[y2s] ambiguous match #{}", youtube.index + 1),
+            "location": { "directory": directory },
+        });
+        if let Some(model) = &self.model {
+            body["model"] = model.clone();
+        }
+
+        let response = self
+            .client
+            .post("/api/session", &body)
+            .await?
+            .ok_or_else(|| {
+                AppError::Opencode("opencode session create returned no body".to_string())
+            })?;
+        response
+            .pointer("/data/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| AppError::Opencode("opencode session create returned no id".to_string()))
     }
 
     async fn resolve_in_session(
@@ -117,18 +136,26 @@ impl OpencodeResolver {
         youtube: &YoutubeTrack,
         candidates: &[ScoredCandidate],
     ) -> Result<OpencodeResolution> {
-        let request = self
-            .config
-            .prompt_request(resolver_prompt(youtube, candidates));
-        let response = timeout(TIMEOUT, self.client.messages().prompt(session_id, &request))
-            .await
-            .map_err(|_| AppError::InvalidInput("opencode resolver timed out".to_string()))?
-            .map_err(|err| AppError::InvalidInput(format!("opencode prompt failed: {err}")))?;
+        let request = json!({ "text": resolver_prompt(youtube, candidates) });
+        timeout(
+            TIMEOUT,
+            self.client
+                .post(&format!("/api/session/{session_id}/prompt"), &request),
+        )
+        .await
+        .map_err(|_| AppError::Opencode("opencode resolver timed out".to_string()))??;
 
-        let text = match text_from_value(&response.extra) {
-            Some(text) => text.to_string(),
-            None => self.wait_for_text(session_id).await?,
-        };
+        timeout(
+            TIMEOUT,
+            self.client.post(
+                &format!("/api/experimental/session/{session_id}/wait"),
+                &json!({}),
+            ),
+        )
+        .await
+        .map_err(|_| AppError::Opencode("opencode resolver timed out".to_string()))??;
+
+        let text = self.wait_for_text(session_id).await?;
         let (choice, reason) = parse_resolution(&text, candidates.len())?;
 
         Ok(OpencodeResolution {
@@ -138,24 +165,30 @@ impl OpencodeResolver {
     }
 
     async fn wait_for_text(&self, session_id: &str) -> Result<String> {
-        for _ in 0..(TIMEOUT.as_secs() * 4) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
             let messages = self
                 .client
-                .messages()
-                .list(session_id)
-                .await
-                .map_err(|err| {
-                    AppError::InvalidInput(format!("opencode message list failed: {err}"))
+                .get(&format!("/api/session/{session_id}/message"))
+                .await?
+                .ok_or_else(|| {
+                    AppError::Opencode("opencode message list returned no body".to_string())
                 })?;
-            if let Some(text) = assistant_text(&messages) {
-                return Ok(text.to_string());
+            if let Some(outcome) = session_outcome(&messages) {
+                if outcome == "succeeded" {
+                    return assistant_text(&messages).ok_or_else(|| {
+                        AppError::Opencode("opencode produced no assistant text".to_string())
+                    });
+                }
+                return Err(AppError::Opencode(session_failure(&messages, outcome)));
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if Instant::now() >= deadline {
+                return Err(AppError::Opencode(
+                    "opencode produced no assistant text".to_string(),
+                ));
+            }
+            sleep(Duration::from_millis(250)).await;
         }
-
-        Err(AppError::InvalidInput(
-            "opencode produced no assistant text".to_string(),
-        ))
     }
 }
 
@@ -168,41 +201,172 @@ impl OpencodeConfig {
         }
     }
 
-    fn prompt_request(&self, text: String) -> PromptRequest {
-        PromptRequest {
-            parts: vec![PromptPart::Text {
-                text,
-                synthetic: None,
-                ignored: None,
-                metadata: None,
-            }],
-            message_id: None,
-            model: self.model.as_deref().map(model_ref),
-            agent: None,
-            no_reply: None,
-            system: None,
-            variant: self.variant.clone(),
+    fn model_ref(&self) -> Result<Option<Value>> {
+        let Some(model) = self.model.as_deref() else {
+            if self.variant.is_some() {
+                return Err(AppError::InvalidInput(
+                    "--opencode-variant requires --opencode-model".to_string(),
+                ));
+            }
+            return Ok(None);
+        };
+        model_ref(model, self.variant.as_deref()).map(Some)
+    }
+}
+
+impl OpencodeClient {
+    fn new(base_url: &str, password: Option<String>) -> Result<Self> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(TIMEOUT)
+            .build()?;
+        Ok(Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            password,
+        })
+    }
+
+    async fn check(&self) -> Result<()> {
+        let info = self
+            .get("/api/info")
+            .await?
+            .ok_or_else(|| AppError::Opencode("empty /api/info response".to_string()))?;
+        if info.get("version").and_then(Value::as_str).is_none() {
+            return Err(AppError::Opencode(
+                "server did not return opencode v2 /api/info".to_string(),
+            ));
         }
+        Ok(())
+    }
+
+    async fn get(&self, path: &str) -> Result<Option<Value>> {
+        self.send(Method::GET, path, None).await
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Option<Value>> {
+        self.send(Method::POST, path, Some(body)).await
+    }
+
+    async fn delete(&self, path: &str) -> Result<Option<Value>> {
+        self.send(Method::DELETE, path, None).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        let url = format!("{}{path}", self.base_url);
+        let mut request = self.http.request(method, &url);
+        if let Some(password) = &self.password {
+            request = request.basic_auth("opencode", Some(password));
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|err| AppError::Opencode(format!("opencode request {path} failed: {err}")))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|err| {
+            AppError::Opencode(format!("opencode response read for {path} failed: {err}"))
+        })?;
+
+        if !status.is_success() {
+            return Err(api_error(path, status, &text));
+        }
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+
+        serde_json::from_str(&text).map(Some).map_err(|err| {
+            AppError::Opencode(format!("opencode returned invalid JSON from {path}: {err}"))
+        })
     }
 }
 
-async fn healthy_client(base_url: &str) -> Result<Client> {
-    let client = client(base_url)?;
-    match client.global().health().await {
-        Ok(health) if health.healthy => Ok(client),
-        _ => Err(AppError::InvalidInput(format!(
-            "opencode server at {base_url} is not healthy"
-        ))),
+async fn ensure_service() -> Result<String> {
+    let output = timeout(
+        COMMAND_TIMEOUT,
+        Command::new("opencode")
+            .args(["service", "start"])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Opencode("timed out starting the opencode service".to_string()))?
+    .map_err(|err| AppError::Opencode(format!("failed to run `opencode service start`: {err}")))?;
+
+    if !output.status.success() {
+        return Err(AppError::Opencode(format!(
+            "`opencode service start` failed: {}",
+            body_excerpt(&String::from_utf8_lossy(&output.stderr))
+        )));
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            AppError::Opencode("`opencode service start` did not report a URL".to_string())
+        })
+}
+
+fn env_password() -> Option<String> {
+    std::env::var("OPENCODE_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+}
+
+fn is_loopback(base_url: &str) -> bool {
+    let Ok(url) = Url::parse(base_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(Host::Domain(domain)) => domain == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
-fn client(base_url: &str) -> Result<Client> {
-    Client::builder()
-        .base_url(base_url)
-        .directory(std::env::current_dir()?.to_string_lossy())
-        .timeout_secs(TIMEOUT.as_secs())
-        .build()
-        .map_err(|err| AppError::InvalidInput(format!("opencode client setup failed: {err}")))
+async fn service_password() -> Option<String> {
+    let output = timeout(
+        COMMAND_TIMEOUT,
+        Command::new("opencode")
+            .args(["service", "get", "password"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let password = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!password.is_empty()).then_some(password)
+}
+
+fn api_error(path: &str, status: StatusCode, body: &str) -> AppError {
+    if status == StatusCode::UNAUTHORIZED {
+        return AppError::Opencode(format!(
+            "opencode API {path} requires authentication; set OPENCODE_PASSWORD"
+        ));
+    }
+
+    AppError::Opencode(format!(
+        "opencode API {path} returned {status}: {}",
+        body_excerpt(body)
+    ))
 }
 
 fn no_choice(reason: impl Into<String>) -> OpencodeResolution {
@@ -212,30 +376,69 @@ fn no_choice(reason: impl Into<String>) -> OpencodeResolution {
     }
 }
 
-fn text_from_value(value: &Value) -> Option<&str> {
-    value.get("parts")?.as_array()?.iter().find_map(|part| {
-        if part.get("type").and_then(Value::as_str) != Some("text") {
-            return None;
-        }
-
-        part.get("text")
-            .or_else(|| part.get("content"))
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-    })
+fn assistant_text(messages: &Value) -> Option<String> {
+    let message = messages_data(messages)
+        .iter()
+        .find(|message| message.get("type").and_then(Value::as_str) == Some("assistant"))?;
+    let text = message
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    (!text.trim().is_empty()).then_some(text)
 }
 
-fn assistant_text(messages: &[Message]) -> Option<&str> {
+fn session_outcome(messages: &Value) -> Option<&str> {
+    messages_data(messages)
+        .iter()
+        .find(|message| message.get("type").and_then(Value::as_str) == Some("idle"))
+        .and_then(|message| message.get("outcome").and_then(Value::as_str))
+}
+
+fn session_failure(messages: &Value, outcome: &str) -> String {
+    let error = messages_data(messages)
+        .iter()
+        .find_map(|message| message.get("error"));
+    let Some(error) = error else {
+        return format!("opencode session {outcome} without an error");
+    };
+
+    let error_type = error.get("type").and_then(Value::as_str).unwrap_or("error");
+    let error_message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown error");
+    format!("opencode session {outcome} ({error_type}): {error_message}")
+}
+
+fn messages_data(messages: &Value) -> &[Value] {
     messages
-        .iter()
-        .rev()
-        .find(|message| message.role() == "assistant")?
-        .parts
-        .iter()
-        .find_map(|part| match part {
-            Part::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn model_ref(value: &str, variant: Option<&str>) -> Result<Value> {
+    let (provider_id, model_id) = value.split_once('/').ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "--opencode-model must be provider/model (got {value:?})"
+        ))
+    })?;
+    if provider_id.is_empty() || model_id.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "--opencode-model must be provider/model (got {value:?})"
+        )));
+    }
+
+    let mut model = json!({ "providerID": provider_id, "id": model_id });
+    if let Some(variant) = variant {
+        model["variant"] = json!(variant);
+    }
+    Ok(model)
 }
 
 fn resolver_prompt(youtube: &YoutubeTrack, candidates: &[ScoredCandidate]) -> String {
@@ -327,19 +530,6 @@ fn extract_json_object(text: &str) -> Option<&str> {
     (start <= end).then_some(&text[start..=end])
 }
 
-fn model_ref(value: &str) -> ModelRef {
-    let (provider_id, model_id) = value
-        .split_once('/')
-        .map(|(provider, model)| (Some(provider.to_owned()), Some(model.to_owned())))
-        .unwrap_or_else(|| (None, Some(value.to_owned())));
-    ModelRef {
-        provider_id,
-        model_id,
-        variant: None,
-        extra: Value::Null,
-    }
-}
-
 fn duration(ms: u64) -> String {
     let seconds = ms / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -352,19 +542,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_request_sets_model_variant_and_no_agent() {
-        let request = OpencodeConfig::new(
-            None,
-            Some("opencode/minimax-m2.5-free".into()),
-            Some("build".into()),
-        )
-        .prompt_request("prompt".into());
-        let model = request.model.unwrap();
-        assert_eq!(model.provider_id.as_deref(), Some("opencode"));
-        assert_eq!(model.model_id.as_deref(), Some("minimax-m2.5-free"));
-        assert!(model.variant.is_none());
-        assert_eq!(request.variant.as_deref(), Some("build"));
-        assert!(request.agent.is_none());
+    fn model_ref_sets_provider_model_and_variant() {
+        let model = model_ref("opencode/minimax-m2.5-free", Some("max")).unwrap();
+        assert_eq!(model["providerID"], "opencode");
+        assert_eq!(model["id"], "minimax-m2.5-free");
+        assert_eq!(model["variant"], "max");
+    }
+
+    #[test]
+    fn model_ref_requires_provider() {
+        let err = model_ref("minimax-m2.5-free", None).unwrap_err();
+        assert!(err.to_string().contains("provider/model"));
+    }
+
+    #[test]
+    fn variant_requires_model() {
+        let config = OpencodeConfig::new(None, None, Some("max".to_string()));
+        let err = config.model_ref().unwrap_err();
+        assert!(err.to_string().contains("requires --opencode-model"));
     }
 
     #[test]
@@ -380,28 +575,77 @@ mod tests {
     }
 
     #[test]
-    fn extracts_text_from_prompt_response_parts() {
-        let extra = serde_json::json!({
-            "parts": [{"type": "text", "text": "{\"choice\":1,\"reason\":\"ok\"}"}]
+    fn extracts_assistant_text_from_message_content() {
+        let messages = serde_json::json!({
+            "data": [
+                {"type": "idle", "outcome": "succeeded"},
+                {
+                    "type": "assistant",
+                    "content": [
+                        {"type": "text", "text": "{\"choice\":1,"},
+                        {"type": "text", "text": "\"reason\":\"ok\"}"}
+                    ]
+                },
+                {"type": "user", "text": "prompt"}
+            ]
         });
         assert_eq!(
-            text_from_value(&extra).unwrap(),
+            assistant_text(&messages).unwrap(),
             r#"{"choice":1,"reason":"ok"}"#
         );
     }
 
     #[test]
-    fn extracts_last_assistant_text_from_messages() {
-        let messages = serde_json::from_value::<Vec<Message>>(serde_json::json!([{
-            "info": {"id": "msg_1", "sessionId": "ses_1", "role": "assistant", "time": {"created": 1}},
-            "parts": [{"type": "text", "text": "{\"choice\":1,\"reason\":\"ok\"}"}]
-        }]))
-        .unwrap();
-
+    fn reports_failed_idle_outcome() {
+        let messages = serde_json::json!({
+            "data": [
+                {
+                    "type": "idle",
+                    "outcome": "failed",
+                    "error": {"type": "provider.quota", "message": "Insufficient account funds"}
+                }
+            ]
+        });
+        assert_eq!(session_outcome(&messages), Some("failed"));
         assert_eq!(
-            assistant_text(&messages).unwrap(),
-            r#"{"choice":1,"reason":"ok"}"#
+            session_failure(&messages, "failed"),
+            "opencode session failed (provider.quota): Insufficient account funds"
         );
+    }
+
+    #[test]
+    fn ignores_errors_from_recovered_attempts() {
+        let messages = serde_json::json!({
+            "data": [
+                {"type": "idle", "outcome": "succeeded"},
+                {
+                    "type": "assistant",
+                    "error": {"type": "provider.quota", "message": "Insufficient account funds"},
+                    "content": [{"type": "text", "text": "ok"}]
+                }
+            ]
+        });
+        assert_eq!(session_outcome(&messages), Some("succeeded"));
+        assert_eq!(assistant_text(&messages).as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn ignores_text_from_earlier_attempts() {
+        let messages = serde_json::json!({
+            "data": [
+                {"type": "assistant", "content": [{"type": "tool"}]},
+                {"type": "assistant", "content": [{"type": "text", "text": "stale"}]}
+            ]
+        });
+        assert_eq!(assistant_text(&messages), None);
+    }
+
+    #[test]
+    fn loopback_detection_covers_local_hosts() {
+        assert!(is_loopback("http://127.0.0.1:4096"));
+        assert!(is_loopback("http://localhost:4096"));
+        assert!(is_loopback("http://[::1]:4096"));
+        assert!(!is_loopback("https://opencode.example.com"));
     }
 
     #[test]

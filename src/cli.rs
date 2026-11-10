@@ -31,8 +31,8 @@ pub struct Cli {
 
     /// Let opencode resolve ambiguous matches automatically, skipping unresolved tracks.
     ///
-    /// y2s connects to an existing opencode server at http://127.0.0.1:4096,
-    /// or starts one with `opencode serve` if none is running.
+    /// y2s uses the running opencode service, starting it with
+    /// `opencode service start` if needed.
     #[arg(long, visible_alias = "oc")]
     pub opencode: bool,
 
@@ -52,7 +52,7 @@ pub struct Cli {
     )]
     pub opencode_variant: Option<String>,
 
-    /// Existing opencode server URL. Defaults to http://127.0.0.1:4096.
+    /// Existing opencode v2 server URL. Defaults to the running opencode service.
     #[arg(
         long = "opencode-base-url",
         visible_alias = "oc-base-url",

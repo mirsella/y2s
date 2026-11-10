@@ -13,6 +13,9 @@ pub enum AppError {
     #[error("Spotify web API error: {0}")]
     Spotify(String),
 
+    #[error("opencode error: {0}")]
+    Opencode(String),
+
     #[error("cookie error: {0}")]
     Cookie(String),
 

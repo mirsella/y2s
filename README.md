@@ -102,9 +102,12 @@ Optional resolver configuration:
 ```bash
 y2s 'PLxxxxxxxxxxxxxxxx' \
   --opencode-model 'opencode/minimax-m2.5-free' \
-  --opencode-variant default \
-  --opencode-base-url http://127.0.0.1:4096
+  --opencode-variant default
 ```
+
+`y2s` uses the running opencode service, and starts it with
+`opencode service start` if needed. Pass `--opencode-base-url` to use a specific
+v2 server; set `OPENCODE_PASSWORD` if that server requires authentication.
 
 ## CLI
 
@@ -121,7 +124,7 @@ Options:
       --opencode                            Let opencode resolve ambiguous matches automatically, skipping unresolved tracks
       --opencode-model <MODEL>              opencode model
       --opencode-variant <VARIANT>          opencode variant
-      --opencode-base-url <URL>             Existing opencode server URL
+      --opencode-base-url <URL>             Existing opencode v2 server URL
       --dry-run                             Print planned Spotify mutations without applying them
       --concurrency <CONCURRENCY>           Maximum tracks to search on Spotify at once [default: 10]
       --limit <LIMIT>                       Development/debug cap for tracks to process
